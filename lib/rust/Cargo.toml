@@ -1,0 +1,32 @@
+[package]
+name = "sudachi-cxx"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "C++ bindings for sudachi.rs (Rust side of the cxx bridge)"
+license = "Apache-2.0"
+
+[lib]
+name = "sudachi_cxx"
+path = "src/ffi.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+cxx = "1.0"
+sudachi = { path = "../../vendor/sudachi.rs/sudachi" }
+
+[build-dependencies]
+cxx-build = "1.0"
+
+# Debug builds: optimize dependencies (sudachi.rs is very slow unoptimized),
+# keep the bridge crate itself unoptimized for debugging.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+debug = false
+lto = "thin"
+codegen-units = 1
+
+# Keep this package out of any parent workspace.
+[workspace]

@@ -1,0 +1,3 @@
+[submodule "vendor/sudachi.rs"]
+	path = vendor/sudachi.rs
+	url = https://github.com/WorksApplications/sudachi.rs
