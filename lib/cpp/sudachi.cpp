@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "rust/cxx.h"
+#include "sudachi-cxx/include/memory.h"
 #include "sudachi-cxx/src/ffi.rs.h"
 
 namespace sudachi {
@@ -48,6 +49,13 @@ namespace sudachi {
             return rust::String{reinterpret_cast<const char*>(u8.data()), u8.size()};
         }
 
+        ffi::MemoryBlob to_blob(const DictionaryData& data)
+        {
+            const auto bytes = data.bytes();
+            return {data.owner(), reinterpret_cast<const std::uint8_t*>(bytes.data()),
+                    bytes.size()};
+        }
+
         std::vector<std::string_view> views(rust::Slice<const rust::String> strings)
         {
             std::vector<std::string_view> out;
@@ -79,6 +87,22 @@ namespace sudachi {
     }
 
     //
+    // DictionaryData
+    //
+
+    DictionaryData::DictionaryData(std::vector<std::byte> bytes)
+    {
+        auto owned = std::make_shared<const std::vector<std::byte>>(std::move(bytes));
+        _bytes = *owned;
+        _owner = std::move(owned);
+    }
+
+    DictionaryData DictionaryData::copy(std::span<const std::byte> bytes)
+    {
+        return DictionaryData{std::vector<std::byte>(bytes.begin(), bytes.end())};
+    }
+
+    //
     // Dictionary
     //
 
@@ -93,12 +117,23 @@ namespace sudachi {
             o.user_dicts.reserve(options.user_dicts.size());
             for (const auto& p : options.user_dicts)
                 o.user_dicts.push_back(to_rust(p));
-            return adopt(ffi::dictionary_new(o));
+
+            auto memory = std::make_unique<ffi::MemoryDictionaries>();
+            if (options.system_dict_data)
+                memory->system = to_blob(*options.system_dict_data);
+            memory->user.reserve(options.user_dict_data.size());
+            for (const auto& d : options.user_dict_data)
+                memory->user.push_back(to_blob(d));
+            return adopt(ffi::dictionary_new(o, std::move(memory)));
         });
     }
 
     Dictionary::Dictionary(const std::filesystem::path& system_dict)
         : Dictionary{DictionaryOptions{.system_dict = system_dict}}
+    {}
+
+    Dictionary::Dictionary(DictionaryData system_dict)
+        : Dictionary{DictionaryOptions{.system_dict_data = std::move(system_dict)}}
     {}
 
     Dictionary::Dictionary(const Dictionary& other)

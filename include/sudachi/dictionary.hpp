@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -17,6 +18,48 @@
 #include "sudachi/tokenizer.hpp"
 
 namespace sudachi {
+    /// @brief A dictionary image (the contents of a `.dic` file) held in memory.
+    ///
+    /// The bytes must stay valid and unchanged for as long as anything loaded
+    /// from them is alive, including tokenizers and morpheme lists. How that is
+    /// ensured depends on how the DictionaryData was made:
+    /// - from a `std::vector` or with copy(), it owns the bytes;
+    /// - with a `std::shared_ptr` owner, it shares ownership of them;
+    /// - with borrow(), the caller keeps them alive (e.g. static data).
+    ///
+    /// No copy is made except by copy(). Copies of a DictionaryData share the
+    /// same bytes.
+    class DictionaryData {
+    public:
+        /// @brief Takes ownership of `bytes`.
+        explicit DictionaryData(std::vector<std::byte> bytes);
+
+        /// @brief Refers to `bytes`, keeping `owner` alive as long as they are used.
+        DictionaryData(std::shared_ptr<const void> owner, std::span<const std::byte> bytes) noexcept
+            : _owner{std::move(owner)}, _bytes{bytes}
+        {}
+
+        /// @brief Refers to `bytes` without owning them: the caller keeps them
+        ///        alive for as long as anything loaded from them.
+        [[nodiscard]] static DictionaryData borrow(std::span<const std::byte> bytes) noexcept
+        {
+            return DictionaryData{nullptr, bytes};
+        }
+
+        /// @brief Copies `bytes` into a new buffer owned by the result.
+        [[nodiscard]] static DictionaryData copy(std::span<const std::byte> bytes);
+
+        /// @brief The dictionary image.
+        [[nodiscard]] std::span<const std::byte> bytes() const noexcept { return _bytes; }
+
+        /// @brief What keeps the bytes alive (null if borrowed).
+        [[nodiscard]] const std::shared_ptr<const void>& owner() const noexcept { return _owner; }
+
+    private:
+        std::shared_ptr<const void> _owner;
+        std::span<const std::byte> _bytes;
+    };
+
     /// @brief Options for loading a Dictionary.
     ///
     /// Empty values mean "not set". Relative paths inside the configuration are
@@ -34,6 +77,11 @@ namespace sudachi {
         std::filesystem::path system_dict;
         /// User dictionaries, appended to those in the configuration.
         std::vector<std::filesystem::path> user_dicts;
+        /// In-memory system dictionary. If set, `system_dict` and the
+        /// configuration's system dictionary are not read.
+        std::optional<DictionaryData> system_dict_data;
+        /// In-memory user dictionaries, appended after all those given by path.
+        std::vector<DictionaryData> user_dict_data;
     };
 
     /// @brief A loaded Sudachi dictionary (system dictionary, user dictionaries
@@ -51,6 +99,10 @@ namespace sudachi {
         /// @brief Loads a system dictionary with the default configuration.
         /// @throws Error on failure.
         explicit Dictionary(const std::filesystem::path& system_dict);
+
+        /// @brief Loads an in-memory system dictionary with the default configuration.
+        /// @throws Error on failure.
+        explicit Dictionary(DictionaryData system_dict);
 
         Dictionary(const Dictionary& other);
         Dictionary& operator=(const Dictionary& other);

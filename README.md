@@ -68,6 +68,7 @@ or cxx types.
 | Type                         | Purpose                                                                  |
 |------------------------------|--------------------------------------------------------------------------|
 | `sudachi::DictionaryOptions` | Config file / inline JSON, resource dir, system and user dictionaries     |
+| `sudachi::DictionaryData`    | A dictionary image in memory: owned, shared (`shared_ptr`) or borrowed   |
 | `sudachi::Dictionary`        | Loaded dictionary; cheap to copy, thread-safe; creates tokenizers, lookups |
 | `sudachi::Tokenizer`         | `tokenize(text[, mode])`; one per thread                                  |
 | `sudachi::MorphemeList`      | Result; a `std::ranges::random_access_range` of `Morpheme`               |
@@ -79,6 +80,20 @@ Strings are returned as `std::string_view`s and spans that point into the
 owning `MorphemeList` (or `Dictionary`) without copying. They stay valid for as
 long as that object is alive. Tokenizers and lists keep the dictionary data
 alive themselves.
+
+Dictionaries can also be loaded from memory instead of files, without copying
+the image unless `DictionaryData::copy` is used:
+
+```cpp
+std::vector<std::byte> image = /* contents of system.dic */;
+sudachi::Dictionary dict{sudachi::DictionaryData{std::move(image)}};
+
+// or alongside other options; user_dict_data is appended after user_dicts
+sudachi::Dictionary dict2{sudachi::DictionaryOptions{
+    .system_dict_data = sudachi::DictionaryData::borrow(static_image),
+    .user_dict_data = {sudachi::DictionaryData{owner, user_bytes}},
+}};
+```
 
 Configuration follows sudachi.rs. Without `config_file`/`config_json` the
 default `sudachi.json` embedded in sudachi.rs is used. Plugins can be the
@@ -96,7 +111,7 @@ cmake --build build --target sudachi_docs   # -> build/docs/html/index.html
 ```
 include/sudachi/   public headers (include root: include/)
 lib/cpp/           C++ implementation of the public API
-lib/rust/          Rust crate: cxx bridge (src/ffi.rs), build script, Cargo manifest
+lib/rust/          Rust crate: cxx bridge (src/ffi.rs, include/memory.h), build script, Cargo manifest
 tests/             tests, run against sudachi.rs' bundled test dictionary
 examples/          sudachi_tokenize: a minimal CLI
 vendor/            sudachi.rs and cxx (git submodules)

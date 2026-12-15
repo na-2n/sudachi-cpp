@@ -5,18 +5,24 @@
 //! `lib/cpp/`; nothing in this module is part of the public C++ interface.
 
 use std::fmt;
+use std::fs::File;
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
+
+use cxx::UniquePtr;
+use memmap2::Mmap;
 
 use sudachi::analysis::stateful_tokenizer::StatefulTokenizer;
 use sudachi::analysis::Mode;
 use sudachi::config::{Config, ConfigBuilder};
 use sudachi::dic::dictionary::JapaneseDictionary;
+use sudachi::dic::storage::{Storage, SudachiDicData};
 use sudachi::dic::subset::InfoSubset;
 use sudachi::dic::DictionaryAccess;
 use sudachi::error::{SudachiError, SudachiResult};
 
-type SharedDic = Arc<JapaneseDictionary>;
+type SharedDic = Arc<LoadedDictionary>;
 
 /// Error reported to C++ (as `rust::Error`): the message of a
 /// [`SudachiError`] followed by its chain of causes.
@@ -76,13 +82,29 @@ mod ffi {
         user_dicts: Vec<String>,
     }
 
+    unsafe extern "C++" {
+        include!("sudachi-cxx/include/memory.h");
+
+        /// Dictionary images held in memory (see `include/memory.h`).
+        type MemoryDictionaries;
+
+        fn has_system(self: &MemoryDictionaries) -> bool;
+        fn system_bytes(self: &MemoryDictionaries) -> &[u8];
+        fn user_count(self: &MemoryDictionaries) -> usize;
+        /// Caller guarantees `i < user_count()`.
+        fn user_bytes(self: &MemoryDictionaries, i: usize) -> &[u8];
+    }
+
     extern "Rust" {
         type Dictionary;
         type Tokenizer;
         type MorphemeList;
 
         // Dictionary
-        fn dictionary_new(options: &DictionaryOptions) -> Result<Box<Dictionary>>;
+        fn dictionary_new(
+            options: &DictionaryOptions,
+            memory: UniquePtr<MemoryDictionaries>,
+        ) -> Result<Box<Dictionary>>;
         fn clone_box(self: &Dictionary) -> Box<Dictionary>;
         fn pos_count(self: &Dictionary) -> usize;
         fn pos(self: &Dictionary, id: u16) -> &[String];
@@ -140,6 +162,27 @@ impl From<Mode> for ffi::SplitMode {
     }
 }
 
+// SAFETY: `MemoryDictionaries` is never mutated once handed to Rust, its bytes
+// are plain immutable memory, and its owners are `std::shared_ptr`s, whose
+// reference counting is thread-safe.
+unsafe impl Send for ffi::MemoryDictionaries {}
+unsafe impl Sync for ffi::MemoryDictionaries {}
+
+/// A dictionary together with the in-memory images it was loaded from.
+pub struct LoadedDictionary {
+    // Declared first: dropped before the memory it points into.
+    dic: JapaneseDictionary,
+    _memory: Option<UniquePtr<ffi::MemoryDictionaries>>,
+}
+
+impl Deref for LoadedDictionary {
+    type Target = JapaneseDictionary;
+
+    fn deref(&self) -> &JapaneseDictionary {
+        &self.dic
+    }
+}
+
 /// Shared handle to a loaded dictionary.
 pub struct Dictionary(SharedDic);
 
@@ -171,10 +214,65 @@ fn build_config(o: &ffi::DictionaryOptions) -> SudachiResult<Config> {
     Ok(builder.build())
 }
 
-fn dictionary_new(options: &ffi::DictionaryOptions) -> FfiResult<Box<Dictionary>> {
+fn map_file(path: &Path) -> SudachiResult<Storage> {
+    let map = || -> SudachiResult<Storage> {
+        let file = File::open(path)?;
+        // SAFETY: same as sudachi.rs itself; the file must not be modified
+        // while the dictionary is alive.
+        Ok(Storage::File(unsafe { Mmap::map(&file) }?))
+    };
+    map().map_err(|e| e.with_context(path.as_os_str().to_string_lossy()))
+}
+
+/// SAFETY: `bytes` must stay valid and unchanged for as long as the
+/// dictionary built from it is alive; [`LoadedDictionary`] ensures this by
+/// owning the `MemoryDictionaries` they come from.
+unsafe fn borrowed(bytes: &[u8]) -> Storage {
+    Storage::Borrowed(&*(bytes as *const [u8]))
+}
+
+/// Loads a dictionary whose system and/or user dictionaries are in `memory`.
+/// Dictionaries not given in memory are read from the files named by the
+/// configuration; in-memory user dictionaries come after those.
+fn load_with_memory(
+    config: &Config,
+    memory: &ffi::MemoryDictionaries,
+) -> SudachiResult<JapaneseDictionary> {
+    let system = if memory.has_system() {
+        unsafe { borrowed(memory.system_bytes()) }
+    } else {
+        map_file(&config.resolved_system_dict()?)?
+    };
+    let mut data = SudachiDicData::new(system);
+    for path in config.resolved_user_dicts()? {
+        data.add_user(map_file(&path)?);
+    }
+    for i in 0..memory.user_count() {
+        data.add_user(unsafe { borrowed(memory.user_bytes(i)) });
+    }
+    JapaneseDictionary::from_cfg_storage(config, data)
+}
+
+fn dictionary_new(
+    options: &ffi::DictionaryOptions,
+    memory: UniquePtr<ffi::MemoryDictionaries>,
+) -> FfiResult<Box<Dictionary>> {
     let config = build_config(options)?;
-    let dic = JapaneseDictionary::from_cfg(&config)?;
-    Ok(Box::new(Dictionary(Arc::new(dic))))
+    let in_memory = memory
+        .as_ref()
+        .is_some_and(|m| m.has_system() || m.user_count() > 0);
+    let loaded = if in_memory {
+        LoadedDictionary {
+            dic: load_with_memory(&config, memory.as_ref().unwrap())?,
+            _memory: Some(memory),
+        }
+    } else {
+        LoadedDictionary {
+            dic: JapaneseDictionary::from_cfg(&config)?,
+            _memory: None,
+        }
+    };
+    Ok(Box::new(Dictionary(Arc::new(loaded))))
 }
 
 impl Dictionary {

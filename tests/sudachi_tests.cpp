@@ -5,6 +5,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
 #include <functional>
 #include <iostream>
 #include <optional>
@@ -64,6 +69,24 @@ sudachi::Dictionary load_test_dictionary() {
         .config_json = std::string{test_config},
         .resource_dir = SUDACHI_TEST_RESOURCES,
     }};
+}
+
+std::vector<std::byte> read_file(const std::filesystem::path& path) {
+    std::ifstream in{path, std::ios::binary};
+    if (!in) throw std::runtime_error{"cannot open " + path.string()};
+    std::vector<char> chars{std::istreambuf_iterator<char>{in}, {}};
+    const auto* first = reinterpret_cast<const std::byte*>(chars.data());
+    return {first, first + chars.size()};
+}
+
+/// test_config without the dictionary paths, for dictionaries given in memory.
+std::string memory_test_config() {
+    std::string config{test_config};
+    for (std::string_view key : {R"("systemDict": "system.dic.test",)",
+                                 R"("userDict": ["user.dic.test"],)"}) {
+        config.erase(config.find(key), key.size());
+    }
+    return config;
 }
 
 std::vector<std::string> surfaces(const sudachi::MorphemeList& list) {
@@ -228,6 +251,90 @@ void test_errors(sudachi::Dictionary& dict) {
     CHECK(tok.tokenize("").empty());
 }
 
+void test_memory_dictionaries() {
+    const std::filesystem::path resources{SUDACHI_TEST_RESOURCES};
+    const auto config = memory_test_config();
+    const auto check_dict = [](const sudachi::Dictionary& dict, bool with_user) {
+        auto tok = dict.tokenizer();
+        CHECK(surfaces(tok.tokenize("東京都に行った")).size() > 1);
+        const auto user = tok.tokenize("ぴらる");
+        if (with_user) {
+            CHECK(user.size() == 1);
+            CHECK(user[0].dictionary_id() == 1);
+        } else {
+            CHECK(std::ranges::none_of(
+                user, [](sudachi::Morpheme m) { return m.dictionary_id() == 1; }));
+        }
+    };
+
+    // Owned system dictionary, user dictionary sharing ownership. The
+    // tokenizer outlives both the Dictionary and every caller-side handle.
+    {
+        std::optional<sudachi::Tokenizer> tok;
+        {
+            auto user_bytes =
+                std::make_shared<const std::vector<std::byte>>(read_file(resources / "user.dic.test"));
+            sudachi::Dictionary dict{sudachi::DictionaryOptions{
+                .config_json = config,
+                .resource_dir = resources,
+                .system_dict_data = sudachi::DictionaryData{read_file(resources / "system.dic.test")},
+                .user_dict_data = {sudachi::DictionaryData{user_bytes, *user_bytes}},
+            }};
+            check_dict(dict, true);
+            tok.emplace(dict.tokenizer());
+        }
+        CHECK(tok->tokenize("ぴらる")[0].dictionary_id() == 1);
+    }
+
+    // Borrowed system dictionary only, user dictionary from a file path.
+    {
+        const auto system_bytes = read_file(resources / "system.dic.test");
+        sudachi::Dictionary dict{sudachi::DictionaryOptions{
+            .config_json = config,
+            .resource_dir = resources,
+            .user_dicts = {resources / "user.dic.test"},
+            .system_dict_data = sudachi::DictionaryData::borrow(system_bytes),
+        }};
+        check_dict(dict, true);
+    }
+
+    // Copied system dictionary, no user dictionary.
+    {
+        const auto system_bytes = read_file(resources / "system.dic.test");
+        sudachi::Dictionary dict{sudachi::DictionaryOptions{
+            .config_json = config,
+            .resource_dir = resources,
+            .system_dict_data = sudachi::DictionaryData::copy(system_bytes),
+        }};
+        check_dict(dict, false);
+    }
+
+    // In-memory system dictionary overrides the configured path.
+    {
+        sudachi::Dictionary dict{sudachi::DictionaryOptions{
+            .config_json = std::string{test_config},
+            .resource_dir = resources,
+            .system_dict = "/nonexistent/system.dic",
+            .system_dict_data = sudachi::DictionaryData{read_file(resources / "system.dic.test")},
+        }};
+        check_dict(dict, true);
+    }
+
+    // Invalid data is reported, not crashed on.
+    const std::vector<std::byte> garbage(64, std::byte{0x42});
+    CHECK_THROWS(sudachi::Dictionary{sudachi::DictionaryData::copy(garbage)}, sudachi::Error);
+    CHECK_THROWS(sudachi::Dictionary{sudachi::DictionaryData{std::vector<std::byte>{}}},
+                 sudachi::Error);
+    CHECK_THROWS((sudachi::Dictionary{sudachi::DictionaryOptions{
+                     .config_json = config,
+                     .resource_dir = resources,
+                     .system_dict_data =
+                         sudachi::DictionaryData{read_file(resources / "system.dic.test")},
+                     .user_dict_data = {sudachi::DictionaryData::copy(garbage)},
+                 }}),
+                 sudachi::Error);
+}
+
 void test_threads(sudachi::Dictionary& dict) {
     std::vector<std::jthread> threads;
     std::array<std::size_t, 4> sizes{};
@@ -255,6 +362,7 @@ int main() {
         test_lookup_and_pos(dict);
         test_lifetimes();
         test_errors(dict);
+        test_memory_dictionaries();
         test_threads(dict);
     } catch (const std::exception& e) {
         std::cerr << "unexpected exception: " << e.what() << '\n';

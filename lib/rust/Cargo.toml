@@ -13,6 +13,7 @@ crate-type = ["staticlib"]
 
 [dependencies]
 cxx = "1.0"
+memmap2 = "0.9"
 sudachi = { path = "../../vendor/sudachi.rs/sudachi" }
 
 [build-dependencies]

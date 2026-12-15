@@ -2,4 +2,7 @@
 target/
 /.cache/
 compile_commands.json
+*.tsv
 *.dic
+_tmp/
+
